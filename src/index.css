@@ -1,0 +1,238 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", "IBM Plex Sans KR", sans-serif;
+  --font-sans: "IBM Plex Sans KR", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-jarvis-bg: #0A0F1C;
+  --color-jarvis-panel: rgba(13, 21, 38, 0.72);
+  --color-jarvis-cyan: #00F0FF;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #0A0F1C;
+    color: #E8F4FA;
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0, 240, 255, 0.25) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: rgba(0, 240, 255, 0.22);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(0, 240, 255, 0.4);
+  }
+}
+
+.jarvis-ambient {
+  background-color: #0A0F1C;
+  background-image:
+    radial-gradient(circle at 12% 18%, rgba(0, 240, 255, 0.08) 0%, transparent 42%),
+    radial-gradient(circle at 86% 84%, rgba(0, 140, 255, 0.08) 0%, transparent 45%),
+    radial-gradient(circle at 50% 50%, rgba(16, 30, 58, 0.55) 0%, #0A0F1C 72%);
+}
+
+.jarvis-glass {
+  background: rgba(12, 20, 38, 0.7);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(0, 240, 255, 0.14);
+}
+
+.jarvis-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(0, 240, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(0, 240, 255, 0.045) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+.jarvis-glow-text {
+  text-shadow: 0 0 18px rgba(0, 240, 255, 0.45);
+}
+
+.jarvis-glow-ring {
+  box-shadow: 0 0 24px rgba(0, 240, 255, 0.18), inset 0 0 24px rgba(0, 240, 255, 0.06);
+}
+
+.jarvis-btn-primary {
+  background: linear-gradient(135deg, rgba(0, 240, 255, 0.2), rgba(0, 150, 255, 0.18));
+  border: 1px solid rgba(0, 240, 255, 0.5);
+  box-shadow: 0 0 16px rgba(0, 240, 255, 0.16);
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
+              background-color 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.jarvis-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(0, 240, 255, 0.3), rgba(0, 150, 255, 0.28));
+  box-shadow: 0 0 22px rgba(0, 240, 255, 0.32);
+}
+
+@keyframes cursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 1.05em;
+  background-color: #00F0FF;
+  vertical-align: -0.15em;
+  margin-left: 2px;
+  box-shadow: 0 0 10px rgba(0, 240, 255, 0.8);
+  animation: cursorBlink 0.9s steps(1, end) infinite;
+}
+
+@keyframes scanSweep {
+  0% { transform: translateY(-100%); opacity: 0; }
+  15% { opacity: 0.45; }
+  85% { opacity: 0.45; }
+  100% { transform: translateY(100vh); opacity: 0; }
+}
+
+.jarvis-scanline {
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, rgba(0, 240, 255, 0.08), transparent);
+  height: 120px;
+  animation: scanSweep 5.5s linear infinite;
+}
+
+@keyframes overlayIn {
+  0% {
+    opacity: 0;
+    transform: translateY(24px) scale(0.93);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes overlayOut {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.95);
+  }
+}
+
+@keyframes backdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.jarvis-overlay-in {
+  animation: overlayIn 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.jarvis-overlay-out {
+  animation: overlayOut 260ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.jarvis-backdrop-in {
+  animation: backdropIn 240ms ease-out forwards;
+}
+
+@keyframes feedSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sourceFlash {
+  0% {
+    box-shadow: 0 0 0 1px rgba(0, 240, 255, 0.85), 0 0 24px rgba(0, 240, 255, 0.4);
+  }
+  100% {
+    box-shadow: 0 0 0 1px rgba(0, 240, 255, 0.2), 0 0 8px rgba(0, 240, 255, 0.08);
+  }
+}
+
+@keyframes connectorFlow {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  40% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+}
+
+@keyframes drawerIn {
+  0% {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.jarvis-feed-in {
+  animation: feedSlideIn 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.jarvis-source-flash {
+  animation: sourceFlash 650ms ease-out forwards;
+}
+
+.jarvis-connector-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(0, 240, 255, 0.9), transparent);
+  animation: connectorFlow 1.2s ease-in-out infinite;
+}
+
+.jarvis-drawer-in {
+  animation: drawerIn 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jarvis-scanline,
+  .stream-cursor,
+  .jarvis-overlay-in,
+  .jarvis-overlay-out,
+  .jarvis-backdrop-in,
+  .jarvis-feed-in,
+  .jarvis-source-flash,
+  .jarvis-connector-pulse::after,
+  .jarvis-drawer-in {
+    animation: none;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "J.A.R.V.I.S. 크리에이티브 워크스페이스",
+  "description": "음성과 채팅으로 웹사이트와 포스터를 실시간 스트리밍 제작하는 AI 크리에이티브 워크스페이스",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
