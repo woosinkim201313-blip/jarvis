@@ -13,6 +13,7 @@ import type { InvestigationSource } from '../types';
 
 interface TopBarProps {
   userEmail: string;
+  isGuestMode?: boolean;
   activeServices: Record<InvestigationSource, 'idle' | 'active' | 'approval'>;
   workspaceConnected: boolean;
   isReconnecting: boolean;
@@ -39,6 +40,7 @@ const SERVICES: Array<{
 
 export function TopBar({
   userEmail,
+  isGuestMode = false,
   activeServices,
   workspaceConnected,
   isReconnecting,
@@ -77,7 +79,9 @@ export function TopBar({
                   : isActive
                     ? `${label} — 실시간 탐색/실행 중`
                     : needsReconnect
-                      ? `${label} — 사용 시 빠른 재연결 필요`
+                      ? isGuestMode
+                        ? `${label} — 사용 시 Google 로그인 필요`
+                        : `${label} — 사용 시 빠른 재연결 필요`
                       : `${label} — 연결됨`
               }
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-all duration-200 whitespace-nowrap shrink-0 border ${
@@ -104,7 +108,7 @@ export function TopBar({
       {/* Zone 3: Side Monitor Toggle, Controls & Account */}
       <div className="flex items-center gap-1.5 shrink-0">
         <span className="hidden xl:inline text-xs text-slate-400 max-w-[160px] truncate mr-1">
-          {userEmail}
+          {isGuestMode ? '게스트 모드' : userEmail}
         </span>
 
         {!workspaceConnected && (
@@ -112,10 +116,20 @@ export function TopBar({
             type="button"
             disabled={isReconnecting}
             onClick={onReconnectWorkspace}
-            title="로그인 유지 중 · Google Workspace(Drive/Gmail/Calendar) 빠른 재연결"
+            title={
+              isGuestMode
+                ? 'Google 계정을 연결해 Calendar · Gmail · Drive 사용하기'
+                : '로그인 유지 중 · Google Workspace(Drive/Gmail/Calendar) 다시 연결'
+            }
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-amber-400/45 bg-amber-400/12 text-amber-200 hover:bg-amber-400/20 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            <span>{isReconnecting ? '연결 중...' : '연동 갱신'}</span>
+            <span>
+              {isReconnecting
+                ? '이동 중...'
+                : isGuestMode
+                  ? 'Google 연결'
+                  : '연동 갱신'}
+            </span>
           </button>
         )}
 
@@ -166,8 +180,8 @@ export function TopBar({
         <button
           type="button"
           onClick={onLogout}
-          aria-label="로그아웃"
-          title="로그아웃"
+          aria-label={isGuestMode ? '시작 화면으로' : '로그아웃'}
+          title={isGuestMode ? '시작 화면으로' : '로그아웃'}
           className="p-2 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer"
         >
           <LogOut className="w-4 h-4" />

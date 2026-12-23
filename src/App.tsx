@@ -150,10 +150,22 @@ function saveChatHistory(turns: ChatTurn[]): void {
   }
 }
 
+const GUEST_MODE_STORAGE_KEY = 'jarvis_guest_mode_v1';
+
+function loadGuestMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(GUEST_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   // Auth state
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
+  const [isGuestMode, setIsGuestMode] = useState<boolean>(() => loadGuestMode());
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -237,6 +249,7 @@ export default function App() {
   const startWakeListenerRef = useRef<() => void>(() => {});
   const executeCommandRef = useRef<(prompt?: string) => Promise<void>>(async () => {});
   const accessTokenRef = useRef<string | null>(null);
+  const isGuestModeRef = useRef<boolean>(isGuestMode);
   const runsRef = useRef<ExecutionRun[]>(runs);
   const chatTurnsRef = useRef<ChatTurn[]>(chatTurns);
   const sendDirectGeminiRef = useRef<(prompt?: string) => Promise<void>>(async () => {});
@@ -245,20 +258,29 @@ export default function App() {
   isExecutingRef.current = isExecuting;
   isListeningRef.current = isListening;
   accessTokenRef.current = accessToken;
+  isGuestModeRef.current = isGuestMode;
   runsRef.current = runs;
   chatTurnsRef.current = chatTurns;
 
   const speechSupported = Boolean(getSpeechRecognitionCtor());
 
-  // Initialize Firebase Auth (keeps user signed in across refreshes!)
+  // Initialize Firebase Auth (redirect result + persistent local session / guest mode)
   useEffect(() => {
     const unsub = initAuth(
       (signedInUser, token) => {
+        try {
+          window.localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
+        } catch {
+          // ignore storage errors
+        }
+        isGuestModeRef.current = false;
+        setIsGuestMode(false);
         setUser(signedInUser);
         if (token) {
           accessTokenRef.current = token;
           setAccessToken(token);
         }
+        setAuthNotice(null);
         setNeedsAuth(false);
         setIsCheckingAuth(false);
       },
@@ -266,8 +288,12 @@ export default function App() {
         setUser(null);
         accessTokenRef.current = null;
         setAccessToken(null);
-        setNeedsAuth(true);
+        setNeedsAuth(!isGuestModeRef.current);
         setIsCheckingAuth(false);
+      },
+      (errMessage) => {
+        setAuthNotice(errMessage);
+        setIsLoggingIn(false);
       }
     );
     return unsub;
@@ -803,15 +829,31 @@ export default function App() {
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
-      const result = await googleSignIn();
-      setUser(result.user);
-      setAccessToken(result.accessToken);
-      setNeedsAuth(false);
-    } catch {
-      setAuthNotice('Google 로그인이 취소되었거나 차단되었습니다. 팝업 허용 후 다시 시도해 주세요.');
-    } finally {
+      await googleSignIn();
+      // Browser navigates away to Google login; result is handled in initAuth on return.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unauthorized-domain/i.test(msg)) {
+        setAuthNotice(
+          '현재 도메인이 Firebase 승인 도메인에 등록되지 않았습니다. 게스트 모드로 바로 사용하거나 도메인을 등록해 주세요.'
+        );
+      } else {
+        setAuthNotice('Google 로그인 페이지로 이동하지 못했습니다. 다시 시도하거나 게스트 모드로 시작해 주세요.');
+      }
       setIsLoggingIn(false);
     }
+  }, []);
+
+  const handleEnterGuestMode = useCallback(() => {
+    try {
+      window.localStorage.setItem(GUEST_MODE_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    isGuestModeRef.current = true;
+    setIsGuestMode(true);
+    setAuthNotice(null);
+    setNeedsAuth(false);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -819,7 +861,20 @@ export default function App() {
     stopWakeListener();
     stopSpeaking();
     setWakeModeEnabled(false);
-    await logout();
+    try {
+      window.localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    const wasGuest = isGuestModeRef.current;
+    isGuestModeRef.current = false;
+    setIsGuestMode(false);
+    if (!wasGuest) {
+      await logout();
+    } else {
+      setNeedsAuth(true);
+    }
+    setChatViewOpen(false);
     setRuns([]);
     setStatus('idle');
   }, [clearWakeTimers, stopSpeaking, stopWakeListener]);
@@ -913,32 +968,29 @@ export default function App() {
     setIsReconnecting(true);
     setSpeechNotice(null);
     try {
-      const freshToken = await refreshWorkspaceToken(user?.email);
-      accessTokenRef.current = freshToken;
-      setAccessToken(freshToken);
+      if (isGuestModeRef.current || !user) {
+        await googleSignIn();
+      } else {
+        await refreshWorkspaceToken(user.email);
+      }
+      // Browser redirects to Google; token is restored in memory via getRedirectResult.
     } catch {
-      setSpeechNotice('Workspace 연결을 갱신하지 못했습니다. 팝업 허용 후 “연동 갱신”을 다시 눌러 주세요.');
-    } finally {
+      setSpeechNotice('Google 로그인 페이지로 이동하지 못했습니다. 잠시 후 다시 시도해 주세요.');
       setIsReconnecting(false);
     }
-  }, [isReconnecting, user?.email]);
+  }, [isReconnecting, user]);
 
   const ensureWorkspaceToken = useCallback(async (): Promise<string> => {
     if (accessTokenRef.current) return accessTokenRef.current;
-    try {
-      setIsReconnecting(true);
-      const freshToken = await refreshWorkspaceToken(user?.email);
-      accessTokenRef.current = freshToken;
-      setAccessToken(freshToken);
-      return freshToken;
-    } catch {
+    if (isGuestModeRef.current || !user) {
       throw new Error(
-        'Google Workspace 권한 갱신이 필요합니다. 상단의 “연동 갱신” 버튼을 누른 뒤 다시 시도해 주세요.'
+        '게스트 모드에서는 Google Workspace(일정·메일·드라이브) 기능을 사용할 수 없습니다. 상단의 “Google 연결” 버튼을 눌러 로그인해 주세요.'
       );
-    } finally {
-      setIsReconnecting(false);
     }
-  }, [user?.email]);
+    throw new Error(
+      'Google Workspace 권한 갱신이 필요합니다. 상단의 “연동 갱신” 버튼을 눌러 다시 연결해 주세요.'
+    );
+  }, [user]);
 
   const requestUserApproval = useCallback((): Promise<boolean> => {
     return new Promise((resolve) => {
@@ -2652,7 +2704,14 @@ export default function App() {
   }
 
   if (needsAuth) {
-    return <SignedOutScreen onSignIn={handleLogin} isSigningIn={isLoggingIn} notice={authNotice} />;
+    return (
+      <SignedOutScreen
+        onSignIn={handleLogin}
+        onEnterGuest={handleEnterGuestMode}
+        isSigningIn={isLoggingIn}
+        notice={authNotice}
+      />
+    );
   }
 
   const timeText = clockNow.toLocaleTimeString('ko-KR', {
@@ -2670,6 +2729,7 @@ export default function App() {
     <div className="jarvis-ambient h-screen w-screen overflow-hidden flex flex-col text-slate-100 relative">
       <TopBar
         userEmail={user?.email || ''}
+        isGuestMode={isGuestMode}
         activeServices={activeServices}
         workspaceConnected={Boolean(accessToken)}
         isReconnecting={isReconnecting}
