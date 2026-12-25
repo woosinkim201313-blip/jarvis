@@ -41,10 +41,30 @@ export function MiniWebViewer({
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [viewMode, setViewMode] = useState<'auto' | 'summary' | 'iframe'>('auto');
   const reportedFallbackRef = useRef<Set<string>>(new Set());
+  const autoSkippedRef = useRef<Set<string>>(new Set());
+  const lastAutoPickedRef = useRef<string | null>(null);
   const onFallbackRef = useRef(onFallback);
   onFallbackRef.current = onFallback;
+  const onSelectUrlRef = useRef(onSelectUrl);
+  onSelectUrlRef.current = onSelectUrl;
+  const sourcesSignature = validSources.map((s) => s.url).join('|');
 
-  const triggerFallback = (url: string, reason: string) => {
+  useEffect(() => {
+    autoSkippedRef.current.clear();
+    lastAutoPickedRef.current = null;
+  }, [sourcesSignature]);
+
+  const tryAutoAdvanceOrFallback = (url: string, reason: string) => {
+    const isAutoSelected = !activeUrl || activeUrl === lastAutoPickedRef.current;
+    if (isAutoSelected) {
+      autoSkippedRef.current.add(url);
+      const nextEmbedCandidate = validSources.find((s) => !autoSkippedRef.current.has(s.url));
+      if (nextEmbedCandidate) {
+        lastAutoPickedRef.current = nextEmbedCandidate.url;
+        onSelectUrlRef.current(nextEmbedCandidate.url);
+        return;
+      }
+    }
     setEmbedState('blocked');
     setBlockReason(reason);
     if (!reportedFallbackRef.current.has(url)) {
@@ -73,7 +93,7 @@ export function MiniWebViewer({
         if (data.embeddable) {
           setEmbedState('embeddable');
         } else {
-          triggerFallback(
+          tryAutoAdvanceOrFallback(
             selected.url,
             data.reason || '보안 정책으로 미니 뷰어 표시가 제한된 사이트입니다.'
           );
@@ -81,7 +101,7 @@ export function MiniWebViewer({
       })
       .catch(() => {
         if (cancelled) return;
-        triggerFallback(
+        tryAutoAdvanceOrFallback(
           selected.url,
           '사이트 응답을 확인할 수 없어 핵심 요약 카드로 전환했습니다.'
         );
@@ -96,7 +116,7 @@ export function MiniWebViewer({
   useEffect(() => {
     if (!selected || embedState !== 'embeddable' || iframeLoaded || viewMode === 'summary') return;
     const timer = window.setTimeout(() => {
-      triggerFallback(
+      tryAutoAdvanceOrFallback(
         selected.url,
         '페이지 응답이 지연되어 핵심 요약 카드로 자동 전환했습니다.'
       );
@@ -210,7 +230,7 @@ export function MiniWebViewer({
             referrerPolicy="no-referrer"
             onLoad={() => setIframeLoaded(true)}
             onError={() => {
-              triggerFallback(
+              tryAutoAdvanceOrFallback(
                 selected.url,
                 '이 사이트는 내부 창 표시를 허용하지 않아 요약 카드로 전환했습니다.'
               );

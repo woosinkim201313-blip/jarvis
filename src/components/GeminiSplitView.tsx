@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Brain,
   Check,
+  CheckCircle2,
+  Code2,
   Copy,
   ExternalLink,
   Globe,
@@ -11,13 +14,15 @@ import {
   MessageSquare,
   RotateCcw,
   Search,
+  ShieldAlert,
   Sparkles,
   Square,
   Volume2,
+  XCircle,
 } from 'lucide-react';
 import { AudioVisualizer } from './AudioVisualizer';
 import { MiniWebViewer, type WebViewerSource } from './MiniWebViewer';
-import type { AssistantStatus, ChatTurn } from '../types';
+import type { AgentToolCallRecord, AssistantStatus, ChatTurn } from '../types';
 
 interface GeminiSplitViewProps {
   status: AssistantStatus;
@@ -29,6 +34,8 @@ interface GeminiSplitViewProps {
   onSpeakTurn: (text: string) => void;
   onStopSpeaking: () => void;
   onOpenLinkedRun: (runId: string) => void;
+  onApproveAgentCall?: (turnId: string, callId: string) => void;
+  onCancelAgentCall?: (turnId: string, callId: string) => void;
   onNewChat: () => void;
   onBackToStandby: () => void;
   onSuggestPrompt: (prompt: string) => void;
@@ -44,11 +51,14 @@ export function GeminiSplitView({
   onSpeakTurn,
   onStopSpeaking,
   onOpenLinkedRun,
+  onApproveAgentCall,
+  onCancelAgentCall,
   onNewChat,
   onBackToStandby,
   onSuggestPrompt,
 }: GeminiSplitViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedJsonId, setExpandedJsonId] = useState<string | null>(null);
   const [activeWebUrl, setActiveWebUrl] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<'chat' | 'search'>('chat');
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -208,7 +218,11 @@ export function GeminiSplitView({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                  {['오늘 서울 날씨 어때?', '강남 맛집 추천해줘', '최신 AI 뉴스 요약해줘'].map((q) => (
+                  {[
+                    '거실 불 끄고, 내일 7시 식당 예약하고, 잔잔한 재즈 틀어줘',
+                    '생수 2L 한 묶음 주문해줘',
+                    '오늘 서울 날씨 어때?',
+                  ].map((q) => (
                     <button
                       key={q}
                       type="button"
@@ -267,6 +281,43 @@ export function GeminiSplitView({
                         {turn.text || (turn.isStreaming ? '검색하며 답변을 준비하고 있습니다...' : '')}
                         {turn.isStreaming && <span className="stream-cursor" aria-hidden="true" />}
                       </div>
+
+                      {hasSources && isSelected && (
+                        <div className="lg:hidden space-y-1.5 pt-1">
+                          {turn.sources!.slice(0, 3).map((src) => (
+                            <div
+                              key={src.url}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-[#00F0FF]/22 bg-[#081529]/85 px-3 py-2"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectTurn(turn.id);
+                                  setActiveWebUrl(src.url);
+                                  setMobileTab('search');
+                                }}
+                                className="min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                <p className="text-[11px] font-mono text-[#00F0FF] truncate">
+                                  {src.domain}
+                                </p>
+                                <p className="text-xs font-medium text-slate-100 truncate">
+                                  {src.title}
+                                </p>
+                              </button>
+                              <a
+                                href={src.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label="새 탭에서 열기"
+                                className="p-1 rounded-lg text-slate-400 hover:text-[#00F0FF] shrink-0"
+                              >
+                                <ArrowUpRight className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
                       {!turn.isStreaming && (turn.text || turn.linkedRunId) && (
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -396,6 +447,140 @@ export function GeminiSplitView({
               </div>
             ) : (
               <>
+                {/* Parallel Agent Function Calls */}
+                {activeTurn.agentCalls && activeTurn.agentCalls.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium text-[#00F0FF] flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>병렬 도구 실행 ({activeTurn.agentCalls.length}건)</span>
+                      </p>
+                    </div>
+                    <div className="space-y-2">
+                      {activeTurn.agentCalls.map((call: AgentToolCallRecord) => {
+                        const isExpanded = expandedJsonId === call.id;
+                        const isMemory = call.name === 'manage_user_memory';
+                        const isPendingApproval = call.status === 'awaiting_approval';
+                        const isDone = call.status === 'completed';
+                        const isCancelled = call.status === 'cancelled';
+
+                        return (
+                          <div
+                            key={call.id}
+                            className={`rounded-xl border p-3 space-y-2 transition-colors ${
+                              isPendingApproval
+                                ? 'border-amber-400/55 bg-amber-950/25'
+                                : isMemory && isDone
+                                  ? 'border-teal-400/45 bg-teal-950/20'
+                                  : isCancelled
+                                    ? 'border-slate-700/70 bg-slate-900/45 opacity-75'
+                                    : 'border-[#00F0FF]/24 bg-[#09162D]/85'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex items-start gap-2">
+                                {isPendingApproval ? (
+                                  <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                                ) : isMemory ? (
+                                  <Brain className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
+                                ) : call.status === 'running' ? (
+                                  <Loader2 className="w-4 h-4 text-[#00F0FF] animate-spin shrink-0 mt-0.5" />
+                                ) : isCancelled ? (
+                                  <XCircle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                                ) : (
+                                  <CheckCircle2 className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-white">
+                                      {call.label}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      {call.name}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-xs text-slate-300 leading-relaxed">
+                                    {call.summary}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                                  isPendingApproval
+                                    ? 'text-amber-200 border-amber-400/40 bg-amber-500/15'
+                                    : call.isReal
+                                      ? 'text-teal-200 border-teal-400/35 bg-teal-500/12'
+                                      : 'text-cyan-200 border-[#00F0FF]/25 bg-[#00F0FF]/10'
+                                }`}
+                              >
+                                {isPendingApproval
+                                  ? '승인 대기'
+                                  : isCancelled
+                                    ? '취소됨'
+                                    : call.isReal
+                                      ? '실제 저장'
+                                      : '시뮬레이션'}
+                              </span>
+                            </div>
+
+                            {isPendingApproval && (onApproveAgentCall || onCancelAgentCall) && (
+                              <div className="flex items-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => onApproveAgentCall?.(activeTurn.id, call.id)}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#071122] cursor-pointer"
+                                >
+                                  승인 후 실행
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onCancelAgentCall?.(activeTurn.id, call.id)}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-700/80 border border-slate-600/60 cursor-pointer"
+                                >
+                                  취소
+                                </button>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedJsonId(isExpanded ? null : call.id)}
+                                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-[#00F0FF] cursor-pointer"
+                              >
+                                <Code2 className="w-3 h-3" />
+                                <span>{isExpanded ? 'JSON 숨기기' : '파라미터 JSON'}</span>
+                              </button>
+                              {call.searchUrl && (
+                                <a
+                                  href={call.searchUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#00F0FF] hover:underline"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>직접 열기</span>
+                                </a>
+                              )}
+                            </div>
+
+                            {isExpanded && (
+                              <pre className="text-[10px] leading-relaxed font-mono text-cyan-100/90 bg-[#050B16] border border-[#00F0FF]/14 rounded-lg p-2.5 overflow-x-auto max-h-40">
+                                {JSON.stringify(
+                                  { args: call.args, ...(call.result ? { result: call.result } : {}) },
+                                  null,
+                                  2
+                                )}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Queries actually executed by Gemini */}
                 {activeTurn.queries && activeTurn.queries.length > 0 && (
                   <div className="space-y-1.5">
@@ -527,6 +712,7 @@ export function GeminiSplitView({
                 {/* Clean Empty State when Gemini answered directly without web links */}
                 {!activeTurn.isStreaming &&
                   sources.length === 0 &&
+                  !activeTurn.agentCalls?.length &&
                   !activeTurn.searchFallback &&
                   !activeTurn.linkedRunId && (
                     <div className="rounded-xl border border-[#00F0FF]/14 bg-[#081326]/70 p-4 text-xs text-slate-400 leading-relaxed space-y-2">

@@ -6,7 +6,9 @@ import { CommandBar } from './components/CommandBar';
 import { ExecutionOverlay } from './components/ExecutionOverlay';
 import { GeminiSplitView } from './components/GeminiSplitView';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { InstantHudBar, type InstantLinkBannerState } from './components/InstantHudBar';
 import { InvestigationSideMonitor } from './components/InvestigationSideMonitor';
+import { MemoryDrawer } from './components/MemoryDrawer';
 import { SignedOutScreen } from './components/SignedOutScreen';
 import { TopBar } from './components/TopBar';
 import {
@@ -18,6 +20,7 @@ import {
 } from './lib/assistantUtils';
 import {
   clearAccessToken,
+  formatAuthError,
   googleSignIn,
   initAuth,
   logout,
@@ -34,8 +37,24 @@ import {
   sendGmailMessage,
   WorkspaceApiError,
 } from './lib/workspaceApi';
+import { executeAgentToolLocally, shouldUseAlexaAgent } from './lib/agentExecutor';
+import {
+  parseInstantCommand,
+  playTimerBeep,
+  tryOpenExternalUrl,
+} from './lib/instantRouter';
+import { fetchOpenMeteoWeather, isWeatherQuestion } from './lib/weatherClient';
+import {
+  applyMemoryOperation,
+  formatMemoriesForPrompt,
+  loadUserMemories,
+  saveUserMemories,
+  type MemoryCategory,
+  type MemoryEntry,
+} from './lib/memoryStore';
 import {
   createInitialSourceMonitors,
+  type AgentToolCallRecord,
   type AssistantStatus,
   type ChatSearchResult,
   type ChatTurn,
@@ -180,6 +199,17 @@ export default function App() {
   const [chatViewOpen, setChatViewOpen] = useState<boolean>(false);
   const [isExecuting, setIsExecuting] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memories, setMemories] = useState<MemoryEntry[]>(() => loadUserMemories());
+  const memoriesRef = useRef<MemoryEntry[]>(memories);
+  memoriesRef.current = memories;
+
+  // Instant router HUD timer & quick-open link banner
+  const [timerRemainingSec, setTimerRemainingSec] = useState<number | null>(null);
+  const [timerTotalSec, setTimerTotalSec] = useState(0);
+  const [timerLabel, setTimerLabel] = useState('');
+  const [timerFinished, setTimerFinished] = useState(false);
+  const [linkBanner, setLinkBanner] = useState<InstantLinkBannerState | null>(null);
 
   // Voice & input state
   const [inputValue, setInputValue] = useState('');
@@ -527,6 +557,22 @@ export default function App() {
     [ttsEnabled]
   );
 
+  // Instant HUD countdown timer tick + Web Audio chime on completion
+  useEffect(() => {
+    if (timerRemainingSec === null || timerFinished) return;
+    if (timerRemainingSec <= 0) {
+      setTimerFinished(true);
+      setTimerRemainingSec(0);
+      playTimerBeep();
+      speakText(`${timerLabel || ''} 타이머가 종료되었습니다.`.trim());
+      return;
+    }
+    const id = window.setTimeout(() => {
+      setTimerRemainingSec((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+    }, 1000);
+    return () => window.clearTimeout(id);
+  }, [timerRemainingSec, timerFinished, timerLabel, speakText]);
+
   const returnToRestStatus = useCallback(() => {
     wakeActiveRef.current = false;
     capturedCommandRef.current = '';
@@ -829,17 +875,26 @@ export default function App() {
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
-      await googleSignIn();
-      // Browser navigates away to Google login; result is handled in initAuth on return.
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/unauthorized-domain/i.test(msg)) {
-        setAuthNotice(
-          '현재 도메인이 Firebase 승인 도메인에 등록되지 않았습니다. 게스트 모드로 바로 사용하거나 도메인을 등록해 주세요.'
-        );
-      } else {
-        setAuthNotice('Google 로그인 페이지로 이동하지 못했습니다. 다시 시도하거나 게스트 모드로 시작해 주세요.');
+      const outcome = await googleSignIn();
+      if (!outcome.redirected) {
+        try {
+          window.localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
+        } catch {
+          // ignore storage errors
+        }
+        isGuestModeRef.current = false;
+        setIsGuestMode(false);
+        setUser(outcome.user);
+        if (outcome.accessToken) {
+          accessTokenRef.current = outcome.accessToken;
+          setAccessToken(outcome.accessToken);
+        }
+        setNeedsAuth(false);
+        setIsLoggingIn(false);
       }
+      // If redirected, browser navigates away to Google; result is handled in initAuth on return.
+    } catch (err) {
+      setAuthNotice(formatAuthError(err));
       setIsLoggingIn(false);
     }
   }, []);
@@ -968,14 +1023,27 @@ export default function App() {
     setIsReconnecting(true);
     setSpeechNotice(null);
     try {
-      if (isGuestModeRef.current || !user) {
-        await googleSignIn();
-      } else {
-        await refreshWorkspaceToken(user.email);
+      const outcome =
+        isGuestModeRef.current || !user
+          ? await googleSignIn()
+          : await refreshWorkspaceToken(user.email);
+      if (!outcome.redirected) {
+        try {
+          window.localStorage.removeItem(GUEST_MODE_STORAGE_KEY);
+        } catch {
+          // ignore storage errors
+        }
+        isGuestModeRef.current = false;
+        setIsGuestMode(false);
+        setUser(outcome.user);
+        if (outcome.accessToken) {
+          accessTokenRef.current = outcome.accessToken;
+          setAccessToken(outcome.accessToken);
+        }
+        setIsReconnecting(false);
       }
-      // Browser redirects to Google; token is restored in memory via getRedirectResult.
-    } catch {
-      setSpeechNotice('Google 로그인 페이지로 이동하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    } catch (err) {
+      setSpeechNotice(formatAuthError(err));
       setIsReconnecting(false);
     }
   }, [isReconnecting, user]);
@@ -2175,6 +2243,123 @@ export default function App() {
       setInterimTranscript('');
       stopSpeaking();
       stopWakeListener();
+      setLinkBanner(null);
+
+      // 0ms Instant Action Router: TTS + simultaneous window.open in the same synchronous flow (no AI API call!)
+      const instant = parseInstantCommand(prompt);
+      if (instant) {
+        const userTurnId = `u-${Date.now()}`;
+        const assistantTurnId = `a-${Date.now() + 1}`;
+        // 1) Immediately cancel any previous speech & start TTS (non-blocking)
+        speakText(instant.confirmation);
+        if (instant.kind === 'timer') {
+          setTimerTotalSec(instant.durationSec);
+          setTimerRemainingSec(instant.durationSec);
+          setTimerLabel(instant.label);
+          setTimerFinished(false);
+        } else {
+          // 2) Immediately open the target site in the exact same synchronous execution flow (no waiting for TTS!)
+          const opened = tryOpenExternalUrl(instant.url);
+          // 3) Show matching HUD caption + prominent [방금 연 사이트 다시 열기] button until next command
+          setLinkBanner({
+            url: instant.url,
+            label: instant.buttonLabel,
+            title: instant.confirmation,
+            blocked: !opened,
+          });
+        }
+        setChatTurns((prev) => [
+          ...prev,
+          { id: userTurnId, role: 'user', text: prompt, timestamp: nowTimeLabel() },
+          {
+            id: assistantTurnId,
+            role: 'assistant',
+            text: instant.confirmation,
+            timestamp: nowTimeLabel(),
+            ...(instant.kind === 'open_url'
+              ? { fallbackSearchUrl: instant.url, searchFallback: false }
+              : {}),
+          },
+        ]);
+        setSelectedTurnId(assistantTurnId);
+        setStatus('completed');
+        if (wakeModeEnabledRef.current) {
+          window.setTimeout(() => {
+            if (wakeModeEnabledRef.current && !isExecutingRef.current && !isListeningRef.current) {
+              setStatus('standby');
+              startWakeListenerRef.current();
+            }
+          }, 900);
+        }
+        return;
+      }
+
+      // Direct free Open-Meteo weather route (never calls Google Search Grounding)
+      if (isWeatherQuestion(prompt)) {
+        abortRef.current?.abort();
+        const userTurnId = `u-${Date.now()}`;
+        const assistantTurnId = `a-${Date.now() + 1}`;
+        setChatViewOpen(true);
+        setOverlayOpen(false);
+        setChatTurns((prev) => [
+          ...prev,
+          { id: userTurnId, role: 'user', text: prompt, timestamp: nowTimeLabel() },
+          {
+            id: assistantTurnId,
+            role: 'assistant',
+            text: '',
+            timestamp: nowTimeLabel(),
+            isStreaming: true,
+            queries: [],
+            sources: [],
+          },
+        ]);
+        setSelectedTurnId(assistantTurnId);
+        setIsExecuting(true);
+        isExecutingRef.current = true;
+        setStatus('thinking');
+        try {
+          const weather = await fetchOpenMeteoWeather(prompt);
+          setChatTurns((prev) =>
+            prev.map((t) =>
+              t.id === assistantTurnId
+                ? {
+                    ...t,
+                    text: weather.summary,
+                    isStreaming: false,
+                    modelUsed: weather.source || 'kma',
+                  }
+                : t
+            )
+          );
+          isExecutingRef.current = false;
+          setIsExecuting(false);
+          setStatus('completed');
+          speakText(weather.summary);
+        } catch {
+          const errText = '날씨 정보를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.';
+          setChatTurns((prev) =>
+            prev.map((t) =>
+              t.id === assistantTurnId
+                ? { ...t, text: errText, isStreaming: false, isError: true }
+                : t
+            )
+          );
+          isExecutingRef.current = false;
+          setIsExecuting(false);
+          setStatus('error');
+          speakText(errText);
+        }
+        if (wakeModeEnabledRef.current) {
+          window.setTimeout(() => {
+            if (wakeModeEnabledRef.current && !isExecutingRef.current && !isListeningRef.current) {
+              setStatus('standby');
+              startWakeListenerRef.current();
+            }
+          }, 900);
+        }
+        return;
+      }
 
       // Route explicit Workspace / Device commands through the action engine
       if (isExplicitWorkspaceOrDeviceIntent(prompt)) {
@@ -2240,6 +2425,114 @@ export default function App() {
       };
 
       try {
+        // Alexa+ central agent flow: parallel function calling + multi-step reasoning + persistent memory
+        if (shouldUseAlexaAgent(prompt)) {
+          let currentMemories = memoriesRef.current;
+          const allToolRecords: AgentToolCallRecord[] = [];
+          let priorSteps: unknown[] = [];
+          let lastToolResults: Array<{ type: 'function_result'; call_id: string; name: string; result: string }> = [];
+          let finalAnswer = '';
+          let modelUsed = '';
+
+          for (let round = 0; round < 3; round++) {
+            const resp = await fetch('/api/agent', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                message: prompt,
+                history,
+                userMemory: formatMemoriesForPrompt(currentMemories),
+                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Seoul',
+                nowIso: new Date().toISOString(),
+                ...(priorSteps.length > 0 ? { priorSteps, toolResults: lastToolResults } : {}),
+              }),
+            });
+
+            if (!resp.ok) {
+              const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `에이전트 오류 (HTTP ${resp.status})`);
+            }
+
+            const data = (await resp.json()) as {
+              type: 'tool_calls' | 'final';
+              calls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+              rawSteps?: unknown[];
+              assistantText?: string;
+              answer?: string;
+              modelUsed?: string;
+            };
+
+            if (data.modelUsed) modelUsed = data.modelUsed;
+
+            if (data.type === 'tool_calls' && Array.isArray(data.calls) && data.calls.length > 0) {
+              setStatus('executing');
+              const roundResults: Array<{
+                type: 'function_result';
+                call_id: string;
+                name: string;
+                result: string;
+              }> = [];
+
+              for (const call of data.calls) {
+                const outcome = executeAgentToolLocally(call, currentMemories);
+                if (outcome.nextMemories) {
+                  currentMemories = outcome.nextMemories;
+                  memoriesRef.current = currentMemories;
+                  setMemories(currentMemories);
+                }
+                allToolRecords.push(outcome.record);
+                roundResults.push({
+                  type: 'function_result',
+                  call_id: call.id,
+                  name: call.name,
+                  result: JSON.stringify(outcome.toolResultJson),
+                });
+              }
+
+              patchTurn((t) => ({
+                ...t,
+                agentCalls: [...allToolRecords],
+                text: data.assistantText || t.text,
+                modelUsed,
+              }));
+
+              priorSteps = [...priorSteps, ...(data.rawSteps ?? [])];
+              lastToolResults = roundResults;
+
+              // Check if this round only produced approval-gated actions -> ask model for brief confirmation now.
+              const hasPendingApproval = allToolRecords.some((r) => r.status === 'awaiting_approval');
+              if (round === 2) {
+                finalAnswer =
+                  data.assistantText ||
+                  (hasPendingApproval
+                    ? '요청하신 작업을 준비했으며, 승인 대기 중인 항목을 확인해 주세요.'
+                    : '요청하신 작업을 모두 처리했습니다.');
+                break;
+              }
+              continue;
+            }
+
+            finalAnswer = (data.answer || '요청하신 작업을 처리했습니다.').trim();
+            break;
+          }
+
+          if (!finalAnswer) {
+            finalAnswer = '요청하신 작업을 처리했습니다.';
+          }
+
+          const hasApproval = allToolRecords.some((r) => r.status === 'awaiting_approval');
+          patchTurn((t) => ({
+            ...t,
+            text: finalAnswer,
+            agentCalls: allToolRecords.length > 0 ? [...allToolRecords] : t.agentCalls,
+            isStreaming: false,
+            modelUsed,
+          }));
+          finishChat(hasApproval ? 'awaiting_approval' : 'completed');
+          speakText(finalAnswer);
+          return;
+        }
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2322,13 +2615,28 @@ export default function App() {
             } else if (payload.type === 'search_fallback') {
               searchFallback = true;
               fallbackReason = payload.reason;
-              fallbackSearchUrl = payload.searchUrl;
+              fallbackSearchUrl =
+                payload.searchUrl || `https://www.google.com/search?q=${encodeURIComponent(prompt)}`;
+              const conciseMsg = '실시간 검색 결과 페이지를 엽니다.';
+              speakText(conciseMsg);
+              const opened = tryOpenExternalUrl(fallbackSearchUrl);
+              setLinkBanner({
+                url: fallbackSearchUrl,
+                label: '방금 연 사이트 다시 열기',
+                title: conciseMsg,
+                blocked: !opened,
+              });
               patchTurn((t) => ({
                 ...t,
+                text: conciseMsg,
+                isStreaming: false,
                 searchFallback: true,
                 fallbackReason,
                 fallbackSearchUrl,
               }));
+              await reader.cancel().catch(() => {});
+              finishChat('completed');
+              return;
             } else if (payload.type === 'delta' && payload.text) {
               fullText += payload.text;
               patchTurn((t) => ({ ...t, text: fullText, isStreaming: true }));
@@ -2372,6 +2680,28 @@ export default function App() {
           return;
         }
         const msg = err instanceof Error ? err.message : '응답 처리 중 오류가 발생했습니다.';
+        const isQuotaOrTimeout = /429|한도|quota|timeout|타임아웃|시간\s*초과|rate\s*limit/i.test(msg);
+        if (isQuotaOrTimeout) {
+          const fallbackUrl = `https://www.google.com/search?q=${encodeURIComponent(prompt)}`;
+          const conciseMsg = '실시간 검색 결과 페이지를 엽니다.';
+          speakText(conciseMsg);
+          const opened = tryOpenExternalUrl(fallbackUrl);
+          setLinkBanner({
+            url: fallbackUrl,
+            label: '방금 연 사이트 다시 열기',
+            title: conciseMsg,
+            blocked: !opened,
+          });
+          patchTurn((t) => ({
+            ...t,
+            text: conciseMsg,
+            isStreaming: false,
+            searchFallback: true,
+            fallbackSearchUrl: fallbackUrl,
+          }));
+          finishChat('completed');
+          return;
+        }
         patchTurn((t) => ({
           ...t,
           text: msg,
@@ -2736,6 +3066,8 @@ export default function App() {
         ttsEnabled={ttsEnabled}
         monitorOpen={monitorOpen}
         monitorActiveCount={monitorActiveCount}
+        memoryCount={memories.filter((m) => !m.isDefault).length}
+        onOpenMemory={() => setMemoryOpen(true)}
         onReconnectWorkspace={handleReconnectWorkspace}
         onToggleMonitor={() => setMonitorOpen((prev) => !prev)}
         onToggleTts={() => {
@@ -2763,6 +3095,46 @@ export default function App() {
             setIsPinned(true);
             setShowDetails(false);
             openOverlay();
+          }}
+          onApproveAgentCall={(turnId, callId) => {
+            let approvedSummary = '';
+            setChatTurns((prev) =>
+              prev.map((turn) => {
+                if (turn.id !== turnId || !turn.agentCalls) return turn;
+                const updatedCalls = turn.agentCalls.map((call) => {
+                  if (call.id !== callId) return call;
+                  approvedSummary = call.label.replace(' (승인 대기)', '');
+                  return {
+                    ...call,
+                    status: 'completed' as const,
+                    summary: `${call.summary} · 승인 완료(시뮬레이션)`,
+                    result: { ...(call.result || {}), approvedAt: new Date().toISOString(), status: 'approved_simulated' },
+                  };
+                });
+                return { ...turn, agentCalls: updatedCalls };
+              })
+            );
+            setStatus('completed');
+            if (approvedSummary) {
+              speakText(`${approvedSummary} 요청이 승인되어 처리했습니다.`);
+            }
+          }}
+          onCancelAgentCall={(turnId, callId) => {
+            setChatTurns((prev) =>
+              prev.map((turn) => {
+                if (turn.id !== turnId || !turn.agentCalls) return turn;
+                return {
+                  ...turn,
+                  agentCalls: turn.agentCalls.map((call) =>
+                    call.id === callId
+                      ? { ...call, status: 'cancelled' as const, summary: `${call.summary} · 취소됨` }
+                      : call
+                  ),
+                };
+              })
+            );
+            setStatus('completed');
+            speakText('요청을 취소했습니다.');
           }}
           onNewChat={() => {
             handleStop();
@@ -2931,6 +3303,39 @@ export default function App() {
         onClose={() => setMonitorOpen(false)}
         onRunSimulationDemo={runSimulationDemo}
         isBusy={isExecuting}
+      />
+
+      {/* Persistent Long-Term Memory Drawer */}
+      <MemoryDrawer
+        open={memoryOpen}
+        memories={memories}
+        onClose={() => setMemoryOpen(false)}
+        onAddMemory={(category: MemoryCategory, key: string, value: string) => {
+          const { next } = applyMemoryOperation(memoriesRef.current, 'save', category, key, value);
+          memoriesRef.current = next;
+          setMemories(next);
+        }}
+        onDeleteMemory={(id: string) => {
+          const next = memoriesRef.current.filter((m) => m.id !== id || m.isDefault);
+          saveUserMemories(next);
+          memoriesRef.current = next;
+          setMemories(next);
+        }}
+      />
+
+      <InstantHudBar
+        timerRemainingSec={timerRemainingSec}
+        timerTotalSec={timerTotalSec}
+        timerLabel={timerLabel}
+        timerFinished={timerFinished}
+        onCancelTimer={() => {
+          setTimerRemainingSec(null);
+          setTimerTotalSec(0);
+          setTimerLabel('');
+          setTimerFinished(false);
+        }}
+        linkBanner={linkBanner}
+        onDismissLinkBanner={() => setLinkBanner(null)}
       />
 
       <CommandBar

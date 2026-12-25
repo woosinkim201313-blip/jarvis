@@ -218,6 +218,26 @@ export interface ChatSearchResult {
   snippet?: string;
 }
 
+export type AgentToolCallStatus =
+  | 'running'
+  | 'awaiting_approval'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface AgentToolCallRecord {
+  id: string;
+  name: string;
+  label: string;
+  args: Record<string, unknown>;
+  status: AgentToolCallStatus;
+  summary: string;
+  result?: Record<string, unknown>;
+  requiresApproval: boolean;
+  isReal: boolean;
+  searchUrl?: string;
+}
+
 export interface ChatTurn {
   id: string;
   role: 'user' | 'assistant';
@@ -231,6 +251,8 @@ export interface ChatTurn {
   fallbackReason?: string;
   fallbackSearchUrl?: string;
   modelUsed?: string;
+  /** Optional parallel/multi-step agent tool invocations */
+  agentCalls?: AgentToolCallRecord[];
   /** Optional linked Workspace/Device run for explicit Calendar/Gmail/Drive/Device commands */
   linkedRunId?: string;
   isError?: boolean;

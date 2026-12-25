@@ -1,5 +1,6 @@
 import {
   Activity,
+  Brain,
   Calendar,
   Globe,
   HardDrive,
@@ -20,6 +21,8 @@ interface TopBarProps {
   ttsEnabled: boolean;
   monitorOpen: boolean;
   monitorActiveCount: number;
+  memoryCount?: number;
+  onOpenMemory?: () => void;
   onReconnectWorkspace: () => void;
   onToggleMonitor: () => void;
   onToggleTts: () => void;
@@ -47,6 +50,8 @@ export function TopBar({
   ttsEnabled,
   monitorOpen,
   monitorActiveCount,
+  memoryCount = 0,
+  onOpenMemory,
   onReconnectWorkspace,
   onToggleMonitor,
   onToggleTts,
@@ -130,6 +135,23 @@ export function TopBar({
                   ? 'Google 연결'
                   : '연동 갱신'}
             </span>
+          </button>
+        )}
+
+        {onOpenMemory && (
+          <button
+            type="button"
+            onClick={onOpenMemory}
+            title="장기 메모리 & 사용자 프로필 보기"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[#00F0FF]/20 bg-[#071122]/70 text-slate-300 hover:border-[#00F0FF]/45 hover:text-[#00F0FF] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Brain className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">기억</span>
+            {memoryCount > 0 && (
+              <span className="font-mono tabular-nums text-[11px] text-teal-300">
+                {memoryCount}
+              </span>
+            )}
           </button>
         )}
 

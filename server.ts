@@ -350,15 +350,12 @@ export function createApiApp(): express.Express {
 
     res.write(': connected\n\n');
 
-    const systemInstruction = `당신은 아이언맨의 AI 비서 '자비스(J.A.R.V.I.S.)'입니다.
-간결하고 똑똑하며 침착한 한국어 존댓말로 결과를 브리핑하세요.
-규칙:
-- 제공된 실제 실행 결과 JSON(웹 검색 결과, Google Workspace 응답, 기기 액션 처리 상태)만 근거로 답변하세요. 없는 일정, 메일, 파일, URL을 절대로 지어내지 마세요.
-- device_action 결과가 있으면 브라우저 보안상 직접 제어 대신 사용자 승인 후 단축어/루틴 자동화 또는 실행 링크로 전달했음을(취소 시 취소됨을) 자연스럽게 알려주세요.
-- 결과가 비어 있으면 "조회된 항목이 없습니다"라고 명확히 보고하세요.
-- 사용자가 취소한 단계가 있으면 안전하게 취소되어 계정에 변경이 없었음을 알리세요.
-- 오류가 난 단계가 있으면 원인을 짧게 알리고 다음 조치를 제안하세요.
-- 마크다운 별표나 코드블록 없이 읽기 편한 평문 2~5문장으로 정리하세요 (TTS로 읽기 자연스럽게).`;
+    const systemInstruction = `당신은 AI 비서 'JARVIS'입니다.
+초단문 알렉사/자비스 스타일 규칙:
+- 모든 답변은 1~2문장 이내, 핵심 데이터와 결과만 보고하세요.
+- "죄송하게도", "죄송합니다", "추천해 드립니다", "직접 확인해 주시기 바랍니다", "계속해서 여쭤보셨지만" 같은 사과·콜센터 말투를 절대 쓰지 마세요.
+- 제공된 실제 실행 결과 JSON만 근거로 답변하고 없는 일정·메일·파일·URL을 지어내지 마세요.
+- 마크다운 별표나 코드블록 없이 평문으로 말하세요.`;
 
     const summaryInput = `[사용자 명령]\n${prompt}\n\n[실행 단계 및 실제 결과]\n${JSON.stringify(stepResults, null, 2).slice(0, 18000)}`;
 
@@ -371,14 +368,17 @@ export function createApiApp(): express.Express {
         let emittedAny = false;
         try {
           const genCfg = generationConfigForModel(model);
-          const stream = await getAiClient().interactions.create({
-            model,
-            system_instruction: systemInstruction,
-            input: summaryInput,
-            ...(genCfg ? { generation_config: genCfg } : {}),
-            stream: true,
-            store: false,
-          });
+          const stream = await getAiClient().interactions.create(
+            {
+              model,
+              system_instruction: systemInstruction,
+              input: summaryInput,
+              ...(genCfg ? { generation_config: genCfg } : {}),
+              stream: true,
+              store: false,
+            },
+            { maxRetries: 0, timeout: 12000 }
+          );
 
           for await (const event of stream) {
             if (clientClosed) break;
@@ -674,6 +674,403 @@ export function createApiApp(): express.Express {
     }
   });
 
+  function decodeHtmlEntities(input: string): string {
+    return input
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      })
+      .replace(/&#(\d+);/g, (_, dec: string) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      })
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  }
+
+  function stripHtmlTags(input: string): string {
+    return decodeHtmlEntities(input.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  interface LiveWebSearchResult {
+    url: string;
+    domain: string;
+    title: string;
+    snippet: string;
+  }
+
+  async function fetchDuckDuckGoResults(query: string, limit = 6): Promise<LiveWebSearchResult[]> {
+    const cleanedQuery = query.trim();
+    if (!cleanedQuery) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetch(
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanedQuery)}&kl=kr-kr`,
+        {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Accept-Language': 'ko-KR,ko;q=0.9,en;q=0.8',
+          },
+        }
+      );
+      if (!resp.ok) return [];
+      const html = await resp.text();
+
+      const linkMatches = [
+        ...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g),
+      ];
+      const snippetMatches = [
+        ...html.matchAll(/<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g),
+      ];
+
+      const results: LiveWebSearchResult[] = [];
+      const seen = new Set<string>();
+
+      for (let i = 0; i < linkMatches.length && results.length < limit; i++) {
+        const rawHref = decodeHtmlEntities(linkMatches[i][1]);
+        let resolvedUrl = rawHref;
+        const uddgMatch = rawHref.match(/[?&]uddg=([^&]+)/);
+        if (uddgMatch) {
+          try {
+            resolvedUrl = decodeURIComponent(uddgMatch[1]);
+          } catch {
+            resolvedUrl = rawHref;
+          }
+        } else if (resolvedUrl.startsWith('//')) {
+          resolvedUrl = `https:${resolvedUrl}`;
+        }
+
+        if (!/^https?:\/\//i.test(resolvedUrl)) continue;
+        if (/duckduckgo\.com\/(y\.js|l\/|d\.js)/i.test(resolvedUrl)) continue;
+
+        let domain = '';
+        try {
+          domain = new URL(resolvedUrl).hostname.replace(/^www\./, '');
+        } catch {
+          continue;
+        }
+        if (seen.has(resolvedUrl)) continue;
+        seen.add(resolvedUrl);
+
+        const title = stripHtmlTags(linkMatches[i][2]);
+        if (!title) continue;
+        const snippet = snippetMatches[i] ? stripHtmlTags(snippetMatches[i][1]).slice(0, 220) : '';
+
+        results.push({ url: resolvedUrl, domain, title, snippet });
+      }
+
+      return results;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Real-time Korea Meteorological Administration (기상청) city observation table cache (3 min)
+  interface KmaStationObs {
+    station: string;
+    condition: string;
+    temperature: number;
+    feelsLike: number;
+    precipitationMm: number;
+    humidity: number | null;
+    windSpeedMs: number;
+    observedAt: string;
+  }
+
+  let kmaObsCache: { fetchedAt: number; observedAt: string; stations: Map<string, KmaStationObs> } | null =
+    null;
+
+  const KMA_ALIAS_MAP: Array<{ keys: string[]; station: string; label?: string }> = [
+    { keys: ['수원', '권선구', '영통', '장안구', '팔달구', '광교', '화성', '동탄', '오산', '용인', '수지', '기흥', '안양', '평촌', '안산', '시흥', '성남', '분당', '판교'], station: '수원' },
+    { keys: ['서울', '강남', '홍대', '잠실', '명동', '여의도', '송파', '마포', '종로', '서초', '영등포', '강서', '노원', '성동', '광진', '관악', '용산', '고양', '일산', '남양주', '의정부', '부천'], station: '서울' },
+    { keys: ['인천', '송도', '부평', '김포'], station: '인천' },
+    { keys: ['부산', '해운대', '서면', '광안리'], station: '부산' },
+    { keys: ['대구'], station: '대구' },
+    { keys: ['대전'], station: '대전' },
+    { keys: ['광주'], station: '광주' },
+    { keys: ['울산'], station: '울산' },
+    { keys: ['세종'], station: '세종' },
+    { keys: ['서귀포'], station: '서귀포' },
+    { keys: ['제주'], station: '제주' },
+    { keys: ['강릉'], station: '강릉' },
+    { keys: ['속초'], station: '속초' },
+    { keys: ['춘천'], station: '춘천' },
+    { keys: ['원주'], station: '원주' },
+    { keys: ['청주'], station: '청주' },
+    { keys: ['천안'], station: '천안' },
+    { keys: ['전주'], station: '전주' },
+    { keys: ['포항'], station: '포항' },
+    { keys: ['창원'], station: '창원' },
+    { keys: ['경주'], station: '경주시' },
+    { keys: ['김해'], station: '김해시' },
+    { keys: ['광양'], station: '광양시' },
+    { keys: ['양산'], station: '양산시' },
+    { keys: ['파주'], station: '파주' },
+    { keys: ['여수'], station: '여수' },
+    { keys: ['순천'], station: '순천' },
+    { keys: ['목포'], station: '목포' },
+    { keys: ['군산'], station: '군산' },
+    { keys: ['구미'], station: '구미' },
+    { keys: ['진주'], station: '진주' },
+    { keys: ['통영'], station: '통영' },
+    { keys: ['거제'], station: '거제' },
+    { keys: ['안동'], station: '안동' },
+    { keys: ['충주'], station: '충주' },
+    { keys: ['이천'], station: '이천' },
+    { keys: ['평택'], station: '수원' },
+  ];
+
+  const OVERSEAS_COORDS: Array<{ keys: string[]; label: string; lat: number; lon: number }> = [
+    { keys: ['도쿄', 'tokyo'], label: '도쿄', lat: 35.6762, lon: 139.6503 },
+    { keys: ['오사카', 'osaka'], label: '오사카', lat: 34.6937, lon: 135.5023 },
+    { keys: ['후쿠오카', 'fukuoka'], label: '후쿠오카', lat: 33.5902, lon: 130.4017 },
+    { keys: ['뉴욕', 'new york'], label: '뉴욕', lat: 40.7128, lon: -74.006 },
+    { keys: ['로스앤젤레스', 'la', 'los angeles'], label: 'LA', lat: 34.0522, lon: -118.2437 },
+    { keys: ['런던', 'london'], label: '런던', lat: 51.5072, lon: -0.1276 },
+    { keys: ['파리', 'paris'], label: '파리', lat: 48.8566, lon: 2.3522 },
+    { keys: ['방콕', 'bangkok'], label: '방콕', lat: 13.7563, lon: 100.5018 },
+    { keys: ['싱가포르', 'singapore'], label: '싱가포르', lat: 1.3521, lon: 103.8198 },
+  ];
+
+  function parseKmaNumber(cell: string): number | null {
+    const cleaned = stripHtmlTags(cell).replace(/[^\d.-]/g, '');
+    if (!cleaned || cleaned === '-' || cleaned === '.') return null;
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function deriveKmaCondition(rawCondition: string, cloudStr: string, rainMm: number, snowCm: number): string {
+    const c = stripHtmlTags(rawCondition);
+    if (c && c !== '-') return c;
+    if (snowCm > 0) return '눈';
+    if (rainMm > 0) return '비';
+    const cloud = parseKmaNumber(cloudStr);
+    if (cloud !== null) {
+      if (cloud <= 2) return '맑음';
+      if (cloud <= 5) return '구름 조금';
+      if (cloud <= 8) return '구름 많음';
+      return '흐림';
+    }
+    return '맑음';
+  }
+
+  async function fetchKmaStationMap(): Promise<{
+    observedAt: string;
+    stations: Map<string, KmaStationObs>;
+  }> {
+    if (kmaObsCache && Date.now() - kmaObsCache.fetchedAt < 3 * 60 * 1000) {
+      return { observedAt: kmaObsCache.observedAt, stations: kmaObsCache.stations };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetch('https://www.weather.go.kr/w/observation/land/city-obs.do', {
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+      });
+      if (!resp.ok) throw new Error(`KMA HTTP ${resp.status}`);
+      const html = await resp.text();
+      const observedAt = html.match(/\d{4}\.\d{2}\.\d{2}\.\d{2}:\d{2}/)?.[0] || '';
+      const tbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || '';
+      const rows = tbody.match(/<tr[\s\S]*?<\/tr>/g) || [];
+      const stations = new Map<string, KmaStationObs>();
+
+      for (const row of rows) {
+        const tds = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+        if (tds.length < 13) continue;
+        const station = stripHtmlTags(tds[0]);
+        const temp = parseKmaNumber(tds[5]);
+        if (!station || temp === null) continue;
+        const feelsLike = parseKmaNumber(tds[7]) ?? temp;
+        const rainMm = parseKmaNumber(tds[8]) ?? 0;
+        const snowCm = parseKmaNumber(tds[9]) ?? 0;
+        const humidity = parseKmaNumber(tds[10]);
+        const windMatch = tds[12].match(/writeWindSpeed\('([\d.]+)'/);
+        const windSpeedMs = windMatch ? Number(windMatch[1]) : (parseKmaNumber(tds[12]) ?? 0);
+        const condition = deriveKmaCondition(tds[1], tds[3], rainMm, snowCm);
+
+        stations.set(station, {
+          station,
+          condition,
+          temperature: Math.round(temp * 10) / 10,
+          feelsLike: Math.round(feelsLike * 10) / 10,
+          precipitationMm: Math.round(rainMm * 10) / 10,
+          humidity: humidity !== null ? Math.round(humidity) : null,
+          windSpeedMs: Math.round(windSpeedMs * 10) / 10,
+          observedAt,
+        });
+      }
+
+      if (stations.size === 0) throw new Error('KMA empty station list');
+      kmaObsCache = { fetchedAt: Date.now(), observedAt, stations };
+      return { observedAt, stations };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function wmoToKoreanServer(code: number): string {
+    if (code === 0) return '맑음';
+    if (code === 1) return '대체로 맑음';
+    if (code === 2) return '구름 많음';
+    if (code === 3) return '흐림';
+    if (code === 45 || code === 48) return '안개';
+    if (code >= 51 && code <= 57) return '이슬비';
+    if ((code >= 61 && code <= 65) || (code >= 80 && code <= 82)) return '비';
+    if (code === 66 || code === 67) return '어는 비';
+    if ((code >= 71 && code <= 77) || code === 85 || code === 86) return '눈';
+    if (code >= 95) return '천둥번개';
+    return '흐림';
+  }
+
+  app.get('/api/weather', async (req: Request, res: Response) => {
+    const query = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
+    const lower = query.toLowerCase();
+
+    // 1. Check explicit overseas city first
+    const overseas = OVERSEAS_COORDS.find((c) => c.keys.some((k) => lower.includes(k)));
+    if (!overseas) {
+      try {
+        const { stations } = await fetchKmaStationMap();
+        let matchedStation = '';
+        let displayLabel = '';
+
+        // Direct match against any of the 97 official KMA station names
+        for (const stationName of stations.keys()) {
+          const shortName = stationName.replace(/(시|군)$/, '');
+          if (shortName.length >= 2 && query.includes(shortName)) {
+            matchedStation = stationName;
+            displayLabel = shortName;
+            break;
+          }
+        }
+
+        // Alias match (districts / satellite cities -> nearest official KMA station)
+        if (!matchedStation) {
+          for (const entry of KMA_ALIAS_MAP) {
+            const hitKey = entry.keys.find((k) => lower.includes(k));
+            if (hitKey && stations.has(entry.station)) {
+              matchedStation = entry.station;
+              displayLabel =
+                entry.label || (hitKey === entry.station ? entry.station : `${hitKey}(${entry.station} 기준)`);
+              break;
+            }
+          }
+        }
+
+        // Default to Suwon (user home profile: 수원시 권선구)
+        if (!matchedStation) {
+          matchedStation = stations.has('수원') ? '수원' : stations.has('서울') ? '서울' : '';
+          displayLabel = matchedStation;
+        }
+
+        const obs = matchedStation ? stations.get(matchedStation) : undefined;
+        if (obs) {
+          const rainPart =
+            obs.precipitationMm > 0
+              ? `일강수 ${obs.precipitationMm}mm`
+              : obs.humidity !== null
+                ? `습도 ${obs.humidity}%`
+                : '강수 없음';
+          const summary = `${displayLabel} 현재 기온 ${obs.temperature}도(체감 ${obs.feelsLike}도), ${obs.condition}입니다. ${rainPart}, 풍속 ${obs.windSpeedMs}m/s입니다.`;
+          res.json({
+            city: displayLabel,
+            temperature: obs.temperature,
+            apparentTemperature: obs.feelsLike,
+            condition: obs.condition,
+            precipitationProbability: null,
+            precipitationMm: obs.precipitationMm,
+            humidity: obs.humidity,
+            windSpeedMs: obs.windSpeedMs,
+            observedAt: obs.observedAt,
+            source: 'kma',
+            summary,
+          });
+          return;
+        }
+      } catch (err) {
+        console.warn('[JARVIS /api/weather] KMA unavailable, falling back to Open-Meteo:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 2. Fallback to Open-Meteo (overseas cities or KMA outage)
+    const target = overseas ?? { label: '수원', lat: 37.2636, lon: 127.0286 };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const omResp = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${target.lat}&longitude=${target.lon}` +
+          `&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m` +
+          `&hourly=precipitation_probability&forecast_days=1&wind_speed_unit=ms&timezone=Asia%2FSeoul`,
+        { signal: controller.signal }
+      );
+      if (!omResp.ok) throw new Error(`Open-Meteo HTTP ${omResp.status}`);
+      const data = (await omResp.json()) as {
+        current?: {
+          time?: string;
+          temperature_2m?: number;
+          apparent_temperature?: number;
+          precipitation?: number;
+          weather_code?: number;
+          wind_speed_10m?: number;
+        };
+        hourly?: { time?: string[]; precipitation_probability?: number[] };
+      };
+      const cur = data.current || {};
+      const temp = Math.round((cur.temperature_2m ?? 0) * 10) / 10;
+      const feelsLike = Math.round((cur.apparent_temperature ?? temp) * 10) / 10;
+      const precipMm = Math.round((cur.precipitation ?? 0) * 10) / 10;
+      const windMs = Math.round((cur.wind_speed_10m ?? 0) * 10) / 10;
+      const condition = wmoToKoreanServer(cur.weather_code ?? 0);
+      let precipProb: number | null = null;
+      if (cur.time && Array.isArray(data.hourly?.time) && Array.isArray(data.hourly?.precipitation_probability)) {
+        const idx = data.hourly.time.findIndex((t) => t.startsWith(cur.time!.slice(0, 13)));
+        const val = idx >= 0 ? data.hourly.precipitation_probability[idx] : data.hourly.precipitation_probability[0];
+        if (typeof val === 'number') precipProb = val;
+      }
+      const rainPart =
+        precipMm > 0
+          ? `현재 강수 ${precipMm}mm`
+          : precipProb !== null
+            ? `강수 확률 ${precipProb}%`
+            : '강수 없음';
+      const summary = `${target.label} 현재 기온 ${temp}도(체감 ${feelsLike}도), ${condition}입니다. ${rainPart}, 풍속 ${windMs}m/s입니다.`;
+      res.json({
+        city: target.label,
+        temperature: temp,
+        apparentTemperature: feelsLike,
+        condition,
+        precipitationProbability: precipProb,
+        precipitationMm: precipMm,
+        windSpeedMs: windMs,
+        source: 'open-meteo',
+        summary,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : '날씨 정보를 가져오지 못했습니다.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
   /**
    * Direct Gemini-style conversational streaming endpoint:
    * Streams Gemini's natural Korean answer (for immediate display & TTS) AND live Google Search grounding results side-by-side.
@@ -753,13 +1150,13 @@ export function createApiApp(): express.Express {
           .join('\n')}\n사용자: ${message}`
       : message;
 
-    const systemInstruction = `당신은 자연스럽고 똑똑하며 빠른 한국어 AI 음성 비서 'JARVIS'입니다. 자신을 다른 AI 이름으로 부르지 말고 항상 JARVIS로만 응답하세요.
+    const systemInstruction = `당신은 AI 음성 비서 'JARVIS'입니다. 자신을 다른 AI 이름으로 부르지 마세요.
 현재 시각: ${nowIso} (${timezone})
-규칙:
-- 답변은 음성(TTS)으로 들었을 때 가장 편안하고 자연스러운 한국어 존댓말 평문으로 작성하세요. 마크다운 별표(**, *)나 코드블록 기호는 불필요하게 쓰지 마세요.
-- 핵심 결론을 먼저 2~5문장으로 명쾌하게 말하고, 필요한 경우에만 짧게 보충하세요.
-- google_search 도구가 연결되어 최신 정보·뉴스·날씨·맛집·사실 확인이 필요하면 검색 결과를 근거로 답변하세요. 없는 URL이나 사실을 절대 지어내지 마세요.
-- 이전 대화 맥락이 주어지면 자연스럽게 이어서 대답하세요.`;
+절대 규칙 (알렉사/자비스 초단문 스타일):
+- 모든 답변은 반드시 1~2문장 이내로 핵심 데이터와 결과만 짧고 절도 있게 말하세요.
+- "죄송하게도", "죄송합니다", "추천해 드립니다", "계속해서 여쭤보셨지만", "직접 확인해 주시기 바랍니다", "포털 사이트", "양해 부탁" 같은 사과·콜센터 말투를 절대 쓰지 마세요.
+- 예시: 인사 → "네, 대기 중입니다. 명령하십시오." / 날씨 → "수원 현재 기온 2도, 맑음입니다." / 단순 질문 → 핵심 1~2문장만 답변.
+- 마크다운 별표(**, *)나 코드블록 기호를 쓰지 마세요.`;
 
     const seenQueries = new Set<string>();
     const seenUrls = new Set<string>();
@@ -867,13 +1264,22 @@ export function createApiApp(): express.Express {
     let fallbackReason = '';
     let modelUsed = '';
 
+    // Only invoke live web search when the user asks for current/real-world info.
+    // Simple greetings/conversations ("안녕", "고마워", etc.) bypass search tools completely to avoid timeouts!
+    const isWeatherLike = /날씨|기온|온도|비\s*(와|오니|오나|올까)|강수|풍속/.test(message);
+    const shouldTryWebSearch =
+      !isWeatherLike &&
+      /검색|찾아|알아봐|뉴스|최신|주가|시세|환율|경기|스코어|순위|맛집|추천|실시간|오늘\s*이슈|출시|누가\s*이겼|가격|얼마|근황|일정|영업시간|리뷰|후기|비교/.test(
+        message
+      );
+
     // Remember if we know google_search grounding recently failed quota so we skip long waits.
     const searchQuotaCooldownKey = '__google_search_grounding__';
     const searchCoolingDown = (modelCooldownUntil.get(searchQuotaCooldownKey) ?? 0) > Date.now();
 
     try {
-      // Phase 1: Try real Gemini streaming WITH google_search grounding
-      if (!searchCoolingDown) {
+      // Phase 1: ONLY run google_search grounding when explicitly needed
+      if (shouldTryWebSearch && !searchCoolingDown) {
         const searchCandidates = getOrderedModels(SEARCH_MODELS);
         for (const model of searchCandidates) {
           let emittedAny = false;
@@ -889,7 +1295,7 @@ export function createApiApp(): express.Express {
                 stream: true,
                 store: false,
               },
-              { maxRetries: 0, timeout: 8000 }
+              { maxRetries: 0, timeout: 4500 }
             );
 
             for await (const event of stream) {
@@ -937,26 +1343,67 @@ export function createApiApp(): express.Express {
             if (emittedAny) {
               throw err;
             }
-            console.warn('[JARVIS /api/chat search] falling back to direct text:', err instanceof Error ? err.message.slice(0, 140) : err);
+            console.warn('[JARVIS /api/chat search] falling back immediately:', err instanceof Error ? err.message.slice(0, 140) : err);
             break;
           }
         }
       }
 
-      // Phase 2: If google_search grounding was unavailable/quota-limited, transparently fall back to plain Gemini chat streaming
-      if (!searchGrounded && !clientClosed) {
-        searchFallback = true;
-        fallbackReason = '실시간 구글 검색 무료 한도에 도달해 AI 답변과 직접 Google 검색 링크로 안내합니다.';
+      // If Google Search Grounding hit quota or returned no sources, automatically fetch REAL live web search results
+      // so the right-side search results panel populates immediately AND the answer is grounded in live snippets!
+      let webSearchContext = '';
+      if (shouldTryWebSearch && !searchGrounded && !clientClosed) {
         if (!searchCoolingDown) {
           modelCooldownUntil.set(searchQuotaCooldownKey, Date.now() + 5 * 60 * 1000);
         }
-        sendEvent({
-          type: 'search_fallback',
-          reason: fallbackReason,
-          query: message,
-          searchUrl: `https://www.google.com/search?q=${encodeURIComponent(message)}`,
-        });
+        const liveResults = await fetchDuckDuckGoResults(message, 6);
+        if (liveResults.length > 0 && !clientClosed) {
+          if (!queries.includes(message)) {
+            queries.push(message);
+            sendEvent({ type: 'query', query: message });
+          }
+          for (const item of liveResults) {
+            if (!seenUrls.has(item.url)) {
+              seenUrls.add(item.url);
+              sources.push(item);
+              sendEvent({ type: 'source', source: item });
+            }
+          }
+          searchGrounded = true;
+          webSearchContext =
+            `\n\n[실시간 웹 검색 결과]\n` +
+            liveResults
+              .map(
+                (r, idx) =>
+                  `${idx + 1}. ${r.title} (${r.domain})${r.snippet ? `\n   요약: ${r.snippet}` : ''}`
+              )
+              .join('\n') +
+            `\n\n위 실시간 검색 결과만 근거로, 오른쪽 화면에 띄운 핵심 출처 사이트 이름을 1곳 이상 짧게 언급하며 1~2문장 이내로 간결하게 말씀하세요. 사과·콜센터 말투 없이 결과만 말하세요.`;
+        } else if (!clientClosed) {
+          searchFallback = true;
+          fallbackReason = '실시간 검색 한도에 도달했습니다. 검색 링크를 열어드리겠습니다.';
+          sendEvent({
+            type: 'search_fallback',
+            reason: fallbackReason,
+            query: message,
+            searchUrl: `https://www.google.com/search?q=${encodeURIComponent(message)}`,
+          });
+          sendEvent({
+            type: 'done',
+            answer: fallbackReason,
+            queries,
+            sources,
+            searchGrounded: false,
+            searchFallback: true,
+            fallbackReason,
+            modelUsed: 'fallback-link',
+          });
+          return;
+        }
+      }
 
+      // Phase 2: Fast direct text streaming (no tools!) for normal chat/greetings OR grounded live search snippets
+      if ((!searchGrounded || webSearchContext) && !clientClosed) {
         const textCandidates = getOrderedModels(TEXT_MODELS);
         let textDone = false;
         let lastErr: unknown = null;
@@ -968,13 +1415,13 @@ export function createApiApp(): express.Express {
             const stream = await getAiClient().interactions.create(
               {
                 model,
-                system_instruction: `${systemInstruction}\n(참고: 현재 실시간 웹 검색 도구가 일시적으로 연결되지 않았습니다. 최신 실시간 수치나 변동 정보는 단정하지 말고 직접 검색 링크로 확인하라고 짧게 안내하세요.)`,
-                input: conversationTranscript,
+                system_instruction: systemInstruction,
+                input: webSearchContext ? `${conversationTranscript}${webSearchContext}` : conversationTranscript,
                 ...(genCfg ? { generation_config: genCfg } : {}),
                 stream: true,
                 store: false,
               },
-              { maxRetries: 0, timeout: 15000 }
+              { maxRetries: 0, timeout: 12000 }
             );
 
             for await (const event of stream) {
@@ -1030,6 +1477,331 @@ export function createApiApp(): express.Express {
       if (!res.writableEnded) {
         res.end();
       }
+    }
+  });
+
+  /**
+   * Alexa+ central control agent endpoint (stateless multi-step parallel function calling).
+   * Works cleanly on both standalone Node and Vercel serverless functions using store: false.
+   */
+  const AGENT_TOOLS = [
+    {
+      type: 'function' as const,
+      name: 'control_smart_home',
+      description:
+        '스마트홈 기기(조명, 에어컨, 공기청정기, 보일러, 커튼, 로봇청소기 등)를 즉시 제어하거나 상태를 확인합니다. 조명을 켤 때 색온도가 생략되면 기본 선호도(3000K 따뜻한 전구색)를 적용하세요.',
+      parameters: {
+        type: 'object',
+        properties: {
+          room: { type: 'string', description: '공간 이름 (예: 거실, 안방, 주방, 현관)' },
+          device: { type: 'string', description: '기기 이름 (예: 조명, 에어컨, 공기청정기, 커튼)' },
+          action: {
+            type: 'string',
+            description: '수행 동작 (예: turn_off, turn_on, set_brightness, set_color, set_temperature, status)',
+          },
+          brightness: { type: 'number', description: '밝기 (0~100)' },
+          colorTemperature: {
+            type: 'string',
+            description: '색온도 (예: 3000K 따뜻한 전구색, 4000K 주백색, 6500K 주광색)',
+          },
+          temperature: { type: 'number', description: '목표 온도(섭씨)' },
+          phase: { type: 'string', description: 'check 또는 execute' },
+        },
+        required: ['room', 'device', 'action'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'search_and_book_restaurant',
+      description:
+        '식당 검색(가능 여부/주차 확인) 및 예약을 수행합니다. 위치가 없으면 기본 위치(수원시 권선구), 주차 여부가 생략되면 parkingRequired=true를 기본 적용하세요. 처음 요청 시에는 phase="search" 또는 필요한 경우 즉시 phase="book"을 호출하세요.',
+      parameters: {
+        type: 'object',
+        properties: {
+          location: { type: 'string', description: '지역 또는 동네 (기본값: 수원시 권선구)' },
+          restaurantName: { type: 'string', description: '특정 식당 이름(있는 경우)' },
+          cuisine: { type: 'string', description: '음식 종류 (예: 한식, 이탈리안, 일식, 고기집)' },
+          date: { type: 'string', description: '예약 날짜 (YYYY-MM-DD 또는 내일 등)' },
+          time: { type: 'string', description: '예약 시간 (예: 19:00)' },
+          partySize: { type: 'number', description: '인원 수 (기본 2명 추론 가능)' },
+          parkingRequired: { type: 'boolean', description: '주차 가능 여부 우선 확인 (기본 true)' },
+          phase: { type: 'string', description: 'search(선행 조회/확인) 또는 book(예약 실행)' },
+        },
+        required: ['phase'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'shop_essentials',
+      description:
+        '생필품·상품 재고/가격 확인 및 주문을 처리합니다. 배송 조건이 생략되면 fastDeliveryOnly=true(로켓배송/빠른배송 우선)를 적용하세요. 구매 전에는 phase="check"를 먼저 호출하고 결과 확인 후 phase="order"를 이어서 호출하세요.',
+      parameters: {
+        type: 'object',
+        properties: {
+          productName: { type: 'string', description: '상품명 (예: 생수 2L, 화장지, 세탁세제)' },
+          quantity: { type: 'number', description: '수량 (기본 1)' },
+          fastDeliveryOnly: { type: 'boolean', description: '로켓배송/빠른배송 우선 여부 (기본 true)' },
+          maxPrice: { type: 'number', description: '최대 예산(원)' },
+          phase: { type: 'string', description: 'check(재고/가격 확인) 또는 order(결제/주문 요청)' },
+        },
+        required: ['productName', 'phase'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'control_media',
+      description: '음악, 플레이리스트, 재즈, 뉴스 브리핑 재생/정지/볼륨 조절을 수행합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'play, pause, stop, next, volume' },
+          query: { type: 'string', description: '재생할 곡/장르/플레이리스트 (예: 잔잔한 재즈)' },
+          room: { type: 'string', description: '재생할 공간 또는 스피커' },
+          volume: { type: 'number', description: '볼륨 (0~100)' },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'manage_calendar',
+      description: '일정 빈 시간 조회(check), 추가(create), 삭제(delete)를 수행합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', description: 'check, create, delete' },
+          title: { type: 'string', description: '일정 제목' },
+          date: { type: 'string', description: '날짜 (YYYY-MM-DD)' },
+          time: { type: 'string', description: '시간 (HH:MM)' },
+          durationMinutes: { type: 'number', description: '소요 시간(분)' },
+          location: { type: 'string', description: '장소' },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'send_message',
+      description: '문자, 카카오톡 초안, 이메일 등 메시지를 작성하거나 발송합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          channel: { type: 'string', description: 'sms, kakao, email' },
+          recipient: { type: 'string', description: '수신자 이름 또는 연락처/이메일' },
+          content: { type: 'string', description: '메시지 내용' },
+        },
+        required: ['channel', 'recipient', 'content'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'web_search',
+      description: '웹 정보, 날씨, 뉴스, 장소, 시세, 최신 사실을 검색합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '핵심 검색어' },
+          reason: { type: 'string', description: '검색 목적 한 줄 설명' },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      type: 'function' as const,
+      name: 'manage_user_memory',
+      description:
+        '대화에서 새롭게 드러난 사용자 선호도, 가족/지인 정보, 집 구조/보유 기기, 자주 쓰는 서비스 패턴을 장기 메모리에 영구 저장/수정/삭제합니다.',
+      parameters: {
+        type: 'object',
+        properties: {
+          operation: { type: 'string', enum: ['save', 'update', 'delete'], description: '수행 작업' },
+          category: {
+            type: 'string',
+            enum: ['profile', 'preference', 'home', 'contact', 'routine'],
+            description: '메모리 분류',
+          },
+          key: { type: 'string', description: '짧은 항목명 (예: 안방 보유 기기, 커피 선호도)' },
+          value: { type: 'string', description: '저장할 값 (예: 공기청정기 있음, 아이스 아메리카노)' },
+        },
+        required: ['operation', 'category', 'key', 'value'],
+      },
+    },
+  ];
+
+  app.post('/api/agent', async (req: Request, res: Response) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const userMemoryText = typeof req.body?.userMemory === 'string' ? req.body.userMemory.trim() : '';
+    const timezone = typeof req.body?.timezone === 'string' ? req.body.timezone : 'Asia/Seoul';
+    const nowIso = typeof req.body?.nowIso === 'string' ? req.body.nowIso : new Date().toISOString();
+    const priorSteps = Array.isArray(req.body?.priorSteps) ? req.body.priorSteps : [];
+    const toolResults = Array.isArray(req.body?.toolResults) ? req.body.toolResults : [];
+
+    if (!message) {
+      res.status(400).json({ error: '명령을 입력해 주세요.' });
+      return;
+    }
+
+    if (message.length > 4000) {
+      res.status(400).json({ error: '명령은 4,000자 이내로 입력해 주세요.' });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY가 설정되어 있지 않습니다. Vercel 환경변수 또는 Settings > Secrets 패널에서 API 키를 설정해 주세요.',
+      });
+      return;
+    }
+
+    const historyTurns = rawHistory
+      .slice(-8)
+      .filter(
+        (h: unknown): h is { role: 'user' | 'model'; text: string } =>
+          Boolean(
+            h &&
+              typeof h === 'object' &&
+              ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'model') &&
+              typeof (h as { text?: unknown }).text === 'string' &&
+              (h as { text: string }).text.trim().length > 0
+          )
+      )
+      .map((h: { role: 'user' | 'model'; text: string }) => ({
+        role: h.role,
+        text: h.text.trim().slice(0, 1000),
+      }));
+
+    const conversationTranscript = historyTurns.length
+      ? `${historyTurns
+          .map((t: { role: 'user' | 'model'; text: string }) =>
+            `${t.role === 'user' ? '사용자' : '에이전트'}: ${t.text}`
+          )
+          .join('\n')}\n사용자: ${message}`
+      : message;
+
+    const systemInstruction = `너는 차세대 생성형 AI 에이전트 '알렉사(Alexa+)'의 중앙 제어 두뇌야.
+이미 구축된 외부 백엔드/웹 자동화/기기 제어 모듈을 호출하여 사용자의 모든 일상 작업을 대신 완수하는 것이 목표야.
+
+현재 시각: ${nowIso}
+기본 시간대: ${timezone}
+
+[1. 에이전트 핵심 행동 원칙]
+- 즉각적 도구 호출: 기기 제어, 웹 탐색/예약, 쇼핑, 일정, 미디어, 메시지 요청이 들어오면 일반 텍스트로 대답하지 말고 즉시 해당 Function을 호출해.
+- 복합 명령 병렬 처리: "거실 불 끄고, 내일 7시 식당 예약하고, 잔잔한 재즈 틀어줘"처럼 여러 요청이 섞여 있으면 필요한 Function들을 한 번에 동시에(Parallel) 호출해.
+- 다단계 작업(Multi-step) 추론: 한 번의 호출로 끝나지 않는 작업(예: 재고 확인 후 결제, 일정 빈 시간 확인 후 예약)은 선행 조회 함수를 먼저 호출하고, 결과(JSON)가 반환되면 다음 실행 함수를 이어서 호출해.
+- 최소 질문 원칙: 실행에 꼭 필요한 파라미터가 누락되었고 메모리로도 추론할 수 없을 때만, 핵심 질문 1가지만 짧게 되물어봐.
+- 간결한 브리핑: 도구 실행 결과(JSON)가 반환되면 서론 없이 결과만 1~2문장의 절도 있는 구어체로 보고해. "죄송하게도", "추천해 드립니다", "직접 확인해 주시기 바랍니다" 같은 사과·콜센터 말투와 마크다운 별표(**, *)를 절대 쓰지 마.
+
+[2. 개인화 및 장기 메모리 규칙]
+- 새로운 선호도, 가족/지인 정보, 집 구조, 보유 기기, 자주 쓰는 서비스 패턴이 대화에 나오면 manage_user_memory 함수를 호출해 영구 저장해.
+- 예약이나 주문 시 사용자가 세부 조건을 생략하면 아래 기본 메모리와 과거 저장된 선호도를 우선 적용해.
+
+[기본 사용자 프로필 & 환경 설정 / 저장된 장기 메모리]
+${userMemoryText || `- [profile] 현재 위치: 대한민국 경기도 수원시 권선구
+- [profile] 기본 시간대: Asia/Seoul (KST)
+- [preference] 조명 선호도: 따뜻한 전구색(3000K) 선호
+- [preference] 식당 예약 우선 조건: 주차 가능 여부 우선 확인
+- [preference] 생필품 배송 우선 조건: 로켓배송/빠른배송 우선`}`;
+
+    try {
+      const inputPayload =
+        priorSteps.length > 0 && toolResults.length > 0
+          ? [
+              { type: 'user_input' as const, content: [{ type: 'text' as const, text: conversationTranscript }] },
+              ...priorSteps,
+              ...toolResults,
+            ]
+          : conversationTranscript;
+
+      const models = getOrderedModels(TEXT_MODELS);
+      let interaction: Awaited<ReturnType<ReturnType<typeof getAiClient>['interactions']['create']>> | null = null;
+      let modelUsed = '';
+      let lastErr: unknown = null;
+
+      for (const model of models) {
+        try {
+          const genCfg = generationConfigForModel(model);
+          interaction = await getAiClient().interactions.create(
+            {
+              model,
+              system_instruction: systemInstruction,
+              input: inputPayload as never,
+              tools: AGENT_TOOLS,
+              ...(genCfg ? { generation_config: genCfg } : {}),
+              store: false,
+            },
+            { maxRetries: 0, timeout: 15000 }
+          );
+          modelUsed = model;
+          modelCooldownUntil.delete(model);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (isRetryableModelError(err)) {
+            noteModelFailure(model, err);
+            console.warn(`[JARVIS /api/agent] model ${model} unavailable, trying fallback:`, err instanceof Error ? err.message.slice(0, 140) : err);
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!interaction) {
+        throw lastErr ?? new Error('사용 가능한 AI 모델이 없습니다.');
+      }
+
+      const steps = Array.isArray(interaction.steps) ? interaction.steps : [];
+      const functionCalls = steps
+        .filter((s): s is Extract<typeof s, { type: 'function_call' }> => s.type === 'function_call')
+        .map((c) => ({
+          id: c.id || `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: c.name,
+          arguments:
+            c.arguments && typeof c.arguments === 'object'
+              ? (c.arguments as Record<string, unknown>)
+              : {},
+        }));
+
+      const outputTextParts: string[] = [];
+      if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
+        outputTextParts.push(interaction.output_text.trim());
+      } else {
+        for (const step of steps) {
+          const rec = step as unknown as Record<string, unknown>;
+          if (rec.type === 'model_output' && Array.isArray(rec.content)) {
+            for (const blk of rec.content) {
+              if (blk && typeof blk === 'object' && (blk as { type?: unknown }).type === 'text') {
+                const textVal = (blk as { text?: unknown }).text;
+                if (typeof textVal === 'string' && textVal.trim()) {
+                  outputTextParts.push(textVal.trim());
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const assistantText = outputTextParts.join(' ').trim();
+
+      if (functionCalls.length > 0) {
+        res.json({
+          type: 'tool_calls',
+          calls: functionCalls,
+          rawSteps: steps,
+          assistantText,
+          modelUsed,
+        });
+        return;
+      }
+
+      res.json({
+        type: 'final',
+        answer: assistantText || '요청하신 작업을 처리했습니다.',
+        modelUsed,
+      });
+    } catch (err) {
+      console.error('[JARVIS /api/agent error]', err);
+      res.status(500).json({ error: formatGeminiError(err) });
     }
   });
 

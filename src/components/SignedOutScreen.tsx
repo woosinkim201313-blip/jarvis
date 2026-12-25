@@ -67,7 +67,7 @@ export function SignedOutScreen({
             {isSigningIn ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin text-slate-700" />
-                <span>Google 로그인 페이지로 이동 중...</span>
+                <span>Google 계정 연결 중...</span>
               </>
             ) : (
               <>
@@ -111,7 +111,7 @@ export function SignedOutScreen({
           </button>
 
           <p className="text-[11px] text-slate-400">
-            팝업 차단 환경(모바일 홈 화면 앱 등)에서는 현재 창에서 이동해 로그인하거나 게스트 모드를 이용해 주세요.
+            환경(미리보기·모바일 웹·홈 화면 앱)에 맞게 팝업 또는 현재 창 이동으로 자동 전환되며, 로그인 없이 게스트 모드로도 바로 시작할 수 있습니다.
           </p>
         </div>
       </div>
